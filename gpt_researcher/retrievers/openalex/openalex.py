@@ -1,53 +1,44 @@
-import os
-from typing import Dict, List, Optional
+"""Asynchronous OpenAlex scholarly works retriever."""
 
-import requests
+import asyncio
+import logging
+import os
+import re
+from typing import Any
+
+import httpx
+
+logger = logging.getLogger(__name__)
 
 
 class OpenAlexSearch:
-    """
-    OpenAlex API Retriever.
-
-    OpenAlex (https://openalex.org) is an open catalog of scholarly works.
-    No API key is required for default usage.
-
-    Optional environment variables:
-    - OPENALEX_EMAIL: adds the caller to OpenAlex's polite pool for more
-      predictable rate limits (recommended for production use).
-    - OPENALEX_API_KEY: authenticated access with higher rate limits
-      (register for free at https://openalex.org/).
-
-    See https://docs.openalex.org/how-to-use-the-api/rate-limits-and-authentication
-    for current rate limit details.
-    """
-
     BASE_URL = "https://api.openalex.org/works"
-    VALID_SORT_CRITERIA = [
+    VALID_SORT_CRITERIA = (
         "relevance_score:desc",
         "cited_by_count:desc",
         "publication_date:desc",
-    ]
+    )
+    MAX_ATTEMPTS = 3
+    USER_AGENT = "GPT-Researcher/0.14 OpenAlexRetriever"
 
-    def __init__(self, query: str, sort: str = "relevance_score:desc", query_domains=None):
-        """
-        Initialize the OpenAlexSearch class with a query and sort criterion.
-
-        :param query: Search query string.
-        :param sort: Sort criterion. One of VALID_SORT_CRITERIA.
-        """
+    def __init__(
+        self,
+        query: str,
+        headers: dict[str, str] | None = None,
+        sort: str = "relevance_score:desc",
+        query_domains=None,
+        timeout: float = 10.0,
+    ):
+        if sort not in self.VALID_SORT_CRITERIA:
+            raise ValueError(f"Invalid sort criterion: {sort}")
         self.query = query
-        assert sort in self.VALID_SORT_CRITERIA, f"Invalid sort criterion: {sort}"
         self.sort = sort
-        self.email: Optional[str] = os.environ.get("OPENALEX_EMAIL")
-        self.api_key: Optional[str] = os.environ.get("OPENALEX_API_KEY")
+        self.timeout = timeout
+        self.headers = {"User-Agent": self.USER_AGENT, **(headers or {})}
+        self.email = os.environ.get("OPENALEX_EMAIL")
+        self.api_key = os.environ.get("OPENALEX_API_KEY")
 
-    def search(self, max_results: int = 20) -> List[Dict[str, str]]:
-        """
-        Perform the search on OpenAlex and return results.
-
-        :param max_results: Maximum number of results to retrieve (capped at 25 per request).
-        :return: List of dictionaries containing title, href, and body of each work.
-        """
+    async def search(self, max_results: int = 10) -> list[dict[str, Any]]:
         params = {
             "search": self.query,
             "per_page": min(max_results, 25),
@@ -58,60 +49,119 @@ class OpenAlexSearch:
         if self.api_key:
             params["api_key"] = self.api_key
 
+        async with httpx.AsyncClient(
+            headers=self.headers,
+            timeout=self.timeout,
+        ) as client:
+            for attempt in range(self.MAX_ATTEMPTS):
+                try:
+                    response = await client.get(self.BASE_URL, params=params)
+                    if response.status_code == 429:
+                        if attempt == self.MAX_ATTEMPTS - 1:
+                            return []
+                        await asyncio.sleep(self._retry_delay(response, attempt))
+                        continue
+                    if 500 <= response.status_code < 600:
+                        if attempt == self.MAX_ATTEMPTS - 1:
+                            return []
+                        await asyncio.sleep(attempt + 1)
+                        continue
+                    if response.status_code >= 400:
+                        return []
+                    payload = response.json()
+                    results = payload.get("results", []) if isinstance(payload, dict) else []
+                    return self._normalize_results(results)
+                except (httpx.TimeoutException, httpx.TransportError) as exc:
+                    logger.warning("OpenAlex request attempt %s failed: %s", attempt + 1, exc)
+                    if attempt == self.MAX_ATTEMPTS - 1:
+                        return []
+                    await asyncio.sleep(attempt + 1)
+                except (TypeError, ValueError):
+                    return []
+        return []
+
+    @staticmethod
+    def _retry_delay(response, attempt: int) -> float:
         try:
-            response = requests.get(self.BASE_URL, params=params, timeout=10)
-            response.raise_for_status()
-        except requests.RequestException as e:
-            print(f"An error occurred while accessing OpenAlex API: {e}")
-            return []
+            return min(max(float(response.headers.get("Retry-After", "")), 0.0), 30.0)
+        except (TypeError, ValueError):
+            return float(attempt + 1)
 
-        results = response.json().get("results", [])
-        search_result = []
-        for result in results:
-            title = result.get("title") or "No Title"
-            href = self._pick_href(result)
-            body = self._reconstruct_abstract(result.get("abstract_inverted_index"))
+    @classmethod
+    def _normalize_results(cls, results: list[dict]) -> list[dict[str, Any]]:
+        normalized = []
+        seen_dois: set[str] = set()
+        seen_urls: set[str] = set()
+        seen_titles: set[str] = set()
 
-            if href:
-                search_result.append(
-                    {
-                        "title": title,
-                        "href": href,
-                        "body": body or "Abstract not available",
-                    }
-                )
+        for work in results:
+            title = cls._clean_text(work.get("title"))
+            doi = cls._clean_text(work.get("doi")) or None
+            url = cls._pick_href(work)
+            doi_key = doi.lower() if doi else None
+            url_key = url.rstrip("/").lower() if url else None
+            title_key = title.casefold()
 
-        return search_result
+            if (
+                (doi_key and doi_key in seen_dois)
+                or (url_key and url_key in seen_urls)
+                or (title_key and title_key in seen_titles)
+            ):
+                continue
+
+            authors = [
+                name
+                for authorship in work.get("authorships") or []
+                if (name := cls._clean_text((authorship.get("author") or {}).get("display_name")))
+            ]
+            primary_location = work.get("primary_location") or {}
+            venue = cls._clean_text((primary_location.get("source") or {}).get("display_name")) or None
+            abstract = cls._reconstruct_abstract(work.get("abstract_inverted_index"))
+            normalized.append(
+                {
+                    "title": title,
+                    "href": url,
+                    "body": abstract or "",
+                    "authors": authors,
+                    "year": work.get("publication_year"),
+                    "doi": doi,
+                    "venue": venue,
+                    "citation_count": work.get("cited_by_count"),
+                    "source_type": "academic_paper",
+                    "retriever": "openalex",
+                }
+            )
+            if doi_key:
+                seen_dois.add(doi_key)
+            if url_key:
+                seen_urls.add(url_key)
+            if title_key:
+                seen_titles.add(title_key)
+        return normalized
+
+    @classmethod
+    def _pick_href(cls, work: dict) -> str | None:
+        doi = cls._clean_text(work.get("doi"))
+        if doi:
+            return doi
+        primary = work.get("primary_location") or {}
+        landing_page = cls._clean_text(primary.get("landing_page_url"))
+        return landing_page or cls._clean_text(work.get("id")) or None
 
     @staticmethod
-    def _pick_href(result: dict) -> Optional[str]:
-        """
-        Prefer the open-access PDF URL, then the landing page URL from
-        primary_location, then the OpenAlex work URL as fallback.
-        """
-        oa_location = result.get("best_oa_location") or {}
-        pdf_url = oa_location.get("pdf_url")
-        if pdf_url:
-            return pdf_url
-
-        primary = result.get("primary_location") or {}
-        landing = primary.get("landing_page_url")
-        if landing:
-            return landing
-
-        return result.get("id")
+    def _clean_text(value: Any) -> str:
+        if not isinstance(value, str):
+            return ""
+        return re.sub(r"\s+", " ", value).strip()
 
     @staticmethod
-    def _reconstruct_abstract(inverted: Optional[dict]) -> Optional[str]:
-        """
-        OpenAlex returns abstracts as an inverted index (word -> positions).
-        Reconstruct the original text.
-        """
+    def _reconstruct_abstract(inverted: dict | None) -> str | None:
         if not inverted:
             return None
-        positions: List[tuple] = []
-        for word, indexes in inverted.items():
-            for i in indexes:
-                positions.append((i, word))
-        positions.sort(key=lambda x: x[0])
+        positions = [
+            (position, word)
+            for word, indexes in inverted.items()
+            for position in indexes
+        ]
+        positions.sort(key=lambda item: item[0])
         return " ".join(word for _, word in positions)

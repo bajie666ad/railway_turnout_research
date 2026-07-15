@@ -28,7 +28,7 @@ from .skills.deep_research import DeepResearchSkill
 from .skills.image_generator import ImageGenerator
 from .skills.researcher import ResearchConductor
 from .skills.writer import ReportGenerator
-from .utils.enum import ReportSource, ReportType, Tone
+from .utils.enum import ResearchDomain, ResearchIntent, ReportSource, ReportType, Tone
 from .utils.llm import create_chat_completion
 from .vector_store import VectorStoreWrapper
 
@@ -79,6 +79,7 @@ class GPTResearcher:
         mcp_configs: list[dict] | None = None,
         mcp_max_iterations: int | None = None,
         mcp_strategy: str | None = None,
+        research_domain: str | ResearchDomain | None = None,
         **kwargs
     ):
         """
@@ -136,6 +137,11 @@ class GPTResearcher:
         """
         self.kwargs = kwargs
         self.query = query
+        self.research_domain = ResearchDomain(
+            research_domain or ResearchDomain.GENERAL.value
+        )
+        self.research_intent: ResearchIntent | None = None
+        self.expected_evidence_fields: list[str] = []
         self.report_type = report_type
         self.cfg = Config(config_path)
         self.cfg.set_verbose(verbose)

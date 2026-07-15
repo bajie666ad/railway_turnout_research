@@ -13,8 +13,9 @@ import random
 from ..actions.agent_creator import choose_agent
 from ..actions.query_processing import get_search_results, plan_research_outline
 from ..actions.utils import stream_output
+from ..domains.railway import planner as railway_planner
 from ..document import DocumentLoader, LangChainDocumentLoader, OnlineDocumentLoader
-from ..utils.enum import ReportSource, ReportType
+from ..utils.enum import ResearchDomain, ReportSource, ReportType
 from ..utils.logging_config import get_json_handler
 
 
@@ -71,6 +72,21 @@ class ResearchConductor:
 
         retriever_names = [r.__name__ for r in self.researcher.retrievers]
         # Remove duplicate logging - this will be logged once in conduct_research instead
+
+        if (
+            self.researcher.research_domain
+            == ResearchDomain.RAILWAY_FAULT_DIAGNOSIS
+        ):
+            plan = await railway_planner.plan(
+                query=query,
+                initial_search_results=search_results,
+                cfg=self.researcher.cfg,
+                cost_callback=self.researcher.add_costs,
+                **self.researcher.kwargs,
+            )
+            self.researcher.research_intent = plan.intent
+            self.researcher.expected_evidence_fields = plan.expected_evidence_fields
+            return plan.sub_queries
 
         outline = await plan_research_outline(
             query=query,
@@ -1006,4 +1022,3 @@ class ResearchConductor:
                     "progress": progress
                 }
             )
-

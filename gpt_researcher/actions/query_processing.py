@@ -1,4 +1,5 @@
 import json_repair
+import inspect
 
 from gpt_researcher.llm_provider.generic.base import ReasoningEfforts
 from ..utils.llm import create_chat_completion
@@ -32,7 +33,10 @@ async def get_search_results(query: str, retriever: Any, query_domains: List[str
     else:
         search_retriever = retriever(query, query_domains=query_domains)
     
-    return search_retriever.search()
+    result = search_retriever.search()
+    if inspect.isawaitable(result):
+        return await result
+    return result
 
 async def generate_sub_queries(
     query: str,

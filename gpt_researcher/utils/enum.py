@@ -3,6 +3,19 @@
 from enum import Enum
 
 
+class ResearchDomain(str, Enum):
+    GENERAL = "general"
+    RAILWAY_FAULT_DIAGNOSIS = "railway_fault_diagnosis"
+
+
+class ResearchIntent(str, Enum):
+    LITERATURE_REVIEW = "literature_review"
+    METHOD_ANALYSIS = "method_analysis"
+    PAPER_COMPARISON = "paper_comparison"
+    HARDWARE_SURVEY = "hardware_survey"
+    EXPERIMENT_DESIGN = "experiment_design"
+
+
 class ReportType(Enum):
     """Enumeration of available report types for research output.
 
